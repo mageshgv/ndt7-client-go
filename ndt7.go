@@ -119,6 +119,10 @@ type Client struct {
 	// upload is like download but for the upload test.
 	upload testFn
 
+	// maxTestDuration is the longest a test runs. NewClient sets it to
+	// params.MaxTestDuration.
+	maxTestDuration time.Duration
+
 	// targets and tIndex cache the results from the Locate API.
 	targets []v2.Target
 	tIndex  map[string]int
@@ -156,6 +160,8 @@ func NewClient(clientName, clientVersion string) *Client {
 		upload:  upload.Run,
 		Scheme:  "wss",
 		results: results,
+
+		maxTestDuration: params.MaxTestDuration,
 	}
 }
 
@@ -174,7 +180,25 @@ func (c *Client) doConnect(ctx context.Context, serviceURL string) (*websocket.C
 	headers.Add("Sec-WebSocket-Protocol", params.SecWebSocketProtocol)
 	headers.Add("User-Agent", MakeUserAgent(c.ClientName, c.ClientVersion))
 	conn, _, err := c.connect(c.Dialer, ctx, URL.String(), headers)
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	// Answer pings from their own goroutine. The default handler sends the
+	// pong from the reading goroutine, which then waits for the write lock
+	// while the upload writes a message, so the server's measurements are read
+	// late and the last ones not at all. A write that times out fails every
+	// later write on the connection, so a pong's deadline, which covers waiting
+	// for the lock as well as writing, is one no test reaches: a pong waits as
+	// long as it must while a loss is repaired, and one stuck on a network that
+	// stopped carrying anything still ends.
+	deadline := time.Now().Add(c.maxTestDuration)
+	conn.SetPingHandler(func(data string) error {
+		go func() {
+			_ = conn.WriteControl(websocket.PongMessage, []byte(data), deadline)
+		}()
+		return nil
+	})
+	return conn, nil
 }
 
 // nextURLFromLocate returns the next URL to try from the Locate API.

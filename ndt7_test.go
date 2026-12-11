@@ -2,10 +2,16 @@ package ndt7
 
 import (
 	"context"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/m-lab/go/testingx"
@@ -287,4 +293,139 @@ func TestUploadBadConnection(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error downloading from closed ndt7test server")
 	}
+}
+
+// stallingConn is a connection that stops carrying what the client writes from
+// the first write stallAt picks, as a network that drops out would: from then
+// on a write returns only at its deadline or when the connection is closed.
+// What the server sends still arrives.
+type stallingConn struct {
+	net.Conn
+	stallAt  func(p []byte, written int) bool
+	mu       sync.Mutex
+	written  int
+	deadline time.Time
+	stalled  bool
+	closed   chan struct{}
+	once     sync.Once
+}
+
+// dialStalling dials connections that stall from the first write stallAt
+// picks.
+func dialStalling(stallAt func(p []byte, written int) bool) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &stallingConn{Conn: c, stallAt: stallAt, closed: make(chan struct{})}, nil
+	}
+}
+
+// atPong picks the client's first pong, which can be seen only without TLS.
+func atPong(p []byte, _ int) bool {
+	return len(p) > 0 && p[0] == 0x80|websocket.PongMessage
+}
+
+func (c *stallingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.stallAt(p, c.written) {
+		c.stalled = true
+	}
+	c.written += len(p)
+	stalled, deadline := c.stalled, c.deadline
+	c.mu.Unlock()
+	if !stalled {
+		return c.Conn.Write(p)
+	}
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case <-timeout:
+		return 0, os.ErrDeadlineExceeded
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *stallingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// pingingHandler is a server's upload test that pings the client every 100 ms
+// and reads what it sends, until it closes the connection after closeAfter.
+func pingingHandler(closeAfter time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{Subprotocols: []string{params.SecWebSocketProtocol}}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		go func() {
+			for conn.WriteControl(websocket.PingMessage, []byte("0"), time.Now().Add(time.Second)) == nil {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}()
+		time.AfterFunc(closeAfter, func() { conn.Close() })
+		for {
+			_, rd, err := conn.NextReader()
+			if err != nil {
+				return
+			}
+			io.Copy(io.Discard, rd)
+		}
+	}
+}
+
+// waitForEnd waits for the test's channel to close, failing t if it is still
+// open after within.
+func waitForEnd(t *testing.T, ch <-chan spec.Measurement, within time.Duration) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		for range ch {
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(within):
+		t.Fatalf("the test was still running after %v", within)
+	}
+}
+
+// A pong stuck on a network that stopped carrying anything holds the write
+// lock the upload waits for: the upload still ends, at the pong's deadline.
+func TestStuckPongEndsAtTheMaxTestDuration(t *testing.T) {
+	srv := httptest.NewServer(pingingHandler(time.Second))
+	t.Cleanup(srv.Close)
+	client := NewClient(clientName, clientVersion)
+	client.Scheme = "ws"
+	client.Server = strings.TrimPrefix(srv.URL, "http://")
+	client.Dialer.NetDialContext = dialStalling(atPong)
+	client.maxTestDuration = 2 * time.Second
+
+	ch, err := client.StartUpload(context.Background())
+	testingx.Must(t, err, "failed to start upload")
+	waitForEnd(t, ch, client.maxTestDuration+2*time.Second)
 }

@@ -36,5 +36,9 @@ const UploadURLPath = "/ndt/v7/upload"
 // UploadTimeout is the time after which the upload must stop.
 const UploadTimeout = 10 * time.Second
 
+// MaxTestDuration is the longest a test runs: the ndt7 specification lets an
+// implementation close the connection of a test that has run for 13 s.
+const MaxTestDuration = 13 * time.Second
+
 // UpdateInterval is the interval between client side upload measurements.
 const UpdateInterval = 250 * time.Millisecond
