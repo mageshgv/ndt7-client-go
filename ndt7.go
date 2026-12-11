@@ -116,8 +116,10 @@ type Client struct {
 	// set it in NewClient and you may override it.
 	download testFn
 
-	// upload is like download but for the upload test.
-	upload testFn
+	// prepareUpload prepares what the upload test sends and returns the
+	// function running it. StartUpload calls it before connecting. We set
+	// it in NewClient and you may override it.
+	prepareUpload func() (testFn, error)
 
 	// maxTestDuration is the longest a test runs. NewClient sets it to
 	// params.MaxTestDuration.
@@ -156,10 +158,10 @@ func NewClient(clientName, clientVersion string) *Client {
 		Locate: locate.NewClient(
 			MakeUserAgent(clientName, clientVersion),
 		),
-		tIndex:  map[string]int{},
-		upload:  upload.Run,
-		Scheme:  "wss",
-		results: results,
+		tIndex:        map[string]int{},
+		prepareUpload: upload.Prepare,
+		Scheme:        "wss",
+		results:       results,
 
 		maxTestDuration: params.MaxTestDuration,
 	}
@@ -319,10 +321,15 @@ func (c *Client) StartDownload(ctx context.Context) (<-chan spec.Measurement, er
 	return c.start(ctx, c.download, params.DownloadURLPath)
 }
 
-// StartUpload is like StartDownload but for the upload.
+// StartUpload is like StartDownload but for the upload. It prepares the
+// messages it sends before connecting.
 func (c *Client) StartUpload(ctx context.Context) (<-chan spec.Measurement, error) {
 	c.results[spec.TestUpload] = &LatestMeasurements{}
-	return c.start(ctx, c.upload, params.UploadURLPath)
+	run, err := c.prepareUpload()
+	if err != nil {
+		return nil, err
+	}
+	return c.start(ctx, run, params.UploadURLPath)
 }
 
 // Results returns the test results map.

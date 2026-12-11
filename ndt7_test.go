@@ -61,7 +61,7 @@ func newMockedClient() *Client {
 		// it's just a zero initialized connection (see above)
 		return nil
 	}
-	client.upload = client.download
+	client.prepareUpload = func() (testFn, error) { return client.download, nil }
 	return client
 }
 

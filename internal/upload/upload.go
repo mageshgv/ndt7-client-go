@@ -14,9 +14,8 @@ import (
 	"github.com/m-lab/ndt7-client-go/spec"
 )
 
-// makePreparedMessage generates a prepared message that should be sent
-// over the network for generating network load.
-var makePreparedMessage = func(size int) (*websocket.PreparedMessage, error) {
+// randomLetters returns size random letters, what the upload's messages carry.
+func randomLetters(size int) []byte {
 	const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	data := make([]byte, size)
 	// This is not the fastest algorithm to generate a random string, yet it
@@ -31,6 +30,12 @@ var makePreparedMessage = func(size int) (*websocket.PreparedMessage, error) {
 	for i := range data {
 		data[i] = letterBytes[rand.Intn(len(letterBytes))]
 	}
+	return data
+}
+
+// makePreparedMessage prepares a binary message carrying data. gorilla/websocket
+// copies data, so messages can be made from the same letters.
+var makePreparedMessage = func(data []byte) (*websocket.PreparedMessage, error) {
 	return websocket.NewPreparedMessage(websocket.BinaryMessage, data)
 }
 
@@ -86,43 +91,72 @@ func emit(ch chan<- spec.Measurement, elapsed time.Duration, numBytes int64) {
 	}
 }
 
+// message is a prepared message and the size of its payload.
+type message struct {
+	size     int
+	prepared *websocket.PreparedMessage
+}
+
+// makeMessages prepares one message of every size the upload sends, from
+// params.InitialMessageSize, doubling, up to params.MaxMessageSize, each the
+// start of the same random letters, and the frames a client sends for each.
+func makeMessages() ([]message, error) {
+	data := randomLetters(params.MaxMessageSize)
+	var out []message
+	for size := params.InitialMessageSize; size <= params.MaxMessageSize; size *= 2 {
+		prepared, err := makePreparedMessage(data[:size])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, message{size: size, prepared: prepared})
+	}
+	if err := buildClientFrames(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Prepare prepares the messages the upload sends and returns the test that
+// sends them. Building a message takes long enough to leave the link idle, so
+// everything the upload writes is built here, before connecting, and the
+// upload's writes neither build nor allocate anything.
+func Prepare() (func(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement) error, error) {
+	messages, err := makeMessages()
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement) error {
+		return run(ctx, conn, ch, messages)
+	}, nil
+}
+
 // upload runs the upload until the context is done or the upload
-// timeout expires. It uses the provided websocket conn. It wil emit
-// the amount of bytes written on the provided chan. The returned
-// error is mainly useful for testing, as this code is meant to run
-// in its own goroutine setup by the caller.
+// timeout expires. It uses the provided websocket conn. It sends the
+// first of messages, and moves to the next, twice as large, once the
+// bytes written reach params.ScalingFraction times the current size.
+// It emits the amount of bytes written on the provided chan. The
+// returned error is mainly useful for testing, as this code is meant
+// to run in its own goroutine setup by the caller.
 //
 // Note that upload closes the out channel.
-func upload(ctx context.Context, conn websocketx.Conn, out chan<- int64) error {
+func upload(ctx context.Context, conn websocketx.Conn, out chan<- int64, messages []message) error {
 	defer close(out)
-	bulkMessageSize := params.InitialMessageSize
-	preparedMessage, err := makePreparedMessage(bulkMessageSize)
-	if err != nil {
-		return err
-	}
+	m := 0
 	var total int64
 	for ctx.Err() == nil {
 		err := conn.SetWriteDeadline(time.Now().Add(params.IOTimeout))
 		if err != nil {
 			return err
 		}
-		if err := conn.WritePreparedMessage(preparedMessage); err != nil {
+		if err := conn.WritePreparedMessage(messages[m].prepared); err != nil {
 			return err
 		}
 		// Note that the following is slightly inaccurate because we
 		// are ignoring the WebSocket overhead et al.
-		total += int64(bulkMessageSize)
+		total += int64(messages[m].size)
 		out <- total
-		if bulkMessageSize >= params.MaxMessageSize {
-			continue // No further scaling is required.
-		}
-		if int64(bulkMessageSize) > total/params.ScalingFraction {
-			continue // message size still too big compared to sent data
-		}
-		bulkMessageSize *= 2
-		preparedMessage, err = makePreparedMessage(bulkMessageSize)
-		if err != nil {
-			return err
+		if m+1 < len(messages) && int64(messages[m].size) <= total/params.ScalingFraction {
+			m++
 		}
 	}
 	return nil
@@ -130,20 +164,21 @@ func upload(ctx context.Context, conn websocketx.Conn, out chan<- int64) error {
 
 // uploadAsync runs the upload and returns a channel where progress is
 // emitted. The channel will be close when done.
-func uploadAsync(ctx context.Context, conn websocketx.Conn) <-chan int64 {
+func uploadAsync(ctx context.Context, conn websocketx.Conn, messages []message) <-chan int64 {
 	out := make(chan int64)
-	go upload(ctx, conn, out)
+	go upload(ctx, conn, out, messages)
 	return out
 }
 
-// Run runs the upload test. It runs until the ctx is expired or the
-// upload timeout is expired. It uses the provided conn. It emits on the
-// provided channel upload measurements. The returned error is mainly
-// useful for making this function have the same API of download.Run, for
-// which it makes more sense to return an error.
+// run runs the upload test, sending the prepared messages. It runs until
+// the ctx is expired or the upload timeout is expired. It uses the
+// provided conn. It emits on the provided channel upload measurements.
+// The returned error is mainly useful for making this function have the
+// same API of download.Run, for which it makes more sense to return an
+// error.
 //
 // Note that run closes both ch and conn.
-func Run(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement) error {
+func run(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement, messages []message) error {
 	defer close(ch)
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(ctx, params.UploadTimeout)
@@ -153,7 +188,7 @@ func Run(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement) 
 	go readcounterflow(ctx, conn, ch, errCh)
 	start := time.Now()
 	prev := start
-	for tot := range uploadAsync(ctx, conn) {
+	for tot := range uploadAsync(ctx, conn, messages) {
 		now := time.Now()
 		if now.Sub(prev) > params.UpdateInterval {
 			emit(ch, now.Sub(start), tot)
