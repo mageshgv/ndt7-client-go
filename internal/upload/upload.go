@@ -172,7 +172,8 @@ func uploadAsync(ctx context.Context, conn websocketx.Conn, messages []message) 
 
 // run runs the upload test, sending the prepared messages. It runs until
 // the ctx is expired or the upload timeout is expired. It uses the
-// provided conn. It emits on the provided channel upload measurements.
+// provided conn. It emits on the provided channel upload measurements,
+// and stops reading the server's as soon as it stops writing.
 // The returned error is mainly useful for making this function have the
 // same API of download.Run, for which it makes more sense to return an
 // error.
@@ -195,6 +196,10 @@ func run(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement, 
 			prev = now
 		}
 	}
+	// The upload has stopped writing, at its time limit or at a write that
+	// failed. What the server measures from now on counts time in which the
+	// upload wrote nothing, so the reading stops here too.
+	websocketx.CloseSocket(conn)
 
 	err := <-errCh
 	if err != nil {

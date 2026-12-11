@@ -3,6 +3,7 @@ package ndt7
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -486,4 +487,68 @@ func TestOnConnectedComesBeforeTheTest(t *testing.T) {
 	if startedBeforeConnected {
 		t.Fatal("the test started before OnConnected was called")
 	}
+}
+
+// failingConn is a connection whose writes fail from failAt on, while what the
+// server sends still arrives.
+type failingConn struct {
+	net.Conn
+	failAt time.Time
+}
+
+func (c *failingConn) Write(p []byte) (int, error) {
+	if time.Now().After(c.failAt) {
+		return 0, errors.New("write failed")
+	}
+	return c.Conn.Write(p)
+}
+
+// reportingHandler is a server's upload test that sends a measurement every
+// 50 ms and reads what the client sends, until it closes the connection after
+// closeAfter.
+func reportingHandler(closeAfter time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{Subprotocols: []string{params.SecWebSocketProtocol}}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		go func() {
+			for {
+				_, rd, err := conn.NextReader()
+				if err != nil {
+					return
+				}
+				io.Copy(io.Discard, rd)
+			}
+		}()
+		for end := time.Now().Add(closeAfter); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte("{}")); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// An upload stops reading the server's measurements once it stops writing,
+// here at a write that fails while the server goes on measuring.
+func TestUploadStopsReadingWhenItStopsWriting(t *testing.T) {
+	srv := httptest.NewServer(reportingHandler(5 * time.Second))
+	t.Cleanup(srv.Close)
+	client := NewClient(clientName, clientVersion)
+	client.Scheme = "ws"
+	client.Server = strings.TrimPrefix(srv.URL, "http://")
+	failAt := time.Now().Add(500 * time.Millisecond)
+	client.Dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &failingConn{Conn: c, failAt: failAt}, nil
+	}
+
+	ch, err := client.StartUpload(context.Background())
+	testingx.Must(t, err, "failed to start upload")
+	waitForEnd(t, ch, 2*time.Second)
 }
