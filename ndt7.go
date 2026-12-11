@@ -281,9 +281,14 @@ func (c *Client) start(ctx context.Context, f testFn, p string) (<-chan spec.Mea
 	}
 }
 
+// collectData runs the test f on conn and forwards its measurements to outch.
+// Reads and writes don't watch ctx, so conn is closed when ctx ends: the test
+// then ends at once, whatever it is waiting for.
 func (c *Client) collectData(ctx context.Context, f testFn, conn websocketx.Conn, outch chan<- spec.Measurement) {
 	inch := make(chan spec.Measurement)
 	defer close(outch)
+	stop := context.AfterFunc(ctx, func() { websocketx.CloseSocket(conn) })
+	defer stop()
 	go f(ctx, conn, inch)
 
 	for m := range inch {

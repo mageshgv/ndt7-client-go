@@ -2,7 +2,9 @@
 package websocketx
 
 import (
+	"crypto/tls"
 	"io"
+	"net"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -17,4 +19,18 @@ type Conn interface {
 	SetReadDeadline(t time.Time) error
 	SetWriteDeadline(t time.Time) error
 	WritePreparedMessage(pm *websocket.PreparedMessage) error
+	NetConn() net.Conn
+}
+
+// CloseSocket closes the socket under conn at once, under TLS too: closing TLS
+// first waits to send its closing alert, which a full send buffer or a network
+// that stopped carrying anything holds up for seconds.
+func CloseSocket(conn Conn) {
+	socket := conn.NetConn()
+	if tlsConn, ok := socket.(*tls.Conn); ok {
+		socket = tlsConn.NetConn()
+	}
+	if socket != nil {
+		socket.Close()
+	}
 }

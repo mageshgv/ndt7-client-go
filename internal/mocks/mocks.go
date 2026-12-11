@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"time"
 
@@ -136,4 +137,9 @@ type FailingReader struct{}
 
 func (r *FailingReader) Read(b []byte) (int, error) {
 	return 0, ErrReadFailed
+}
+
+// NetConn returns no connection: the mocked connection has none.
+func (c *Conn) NetConn() net.Conn {
+	return nil
 }

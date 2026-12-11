@@ -2,6 +2,7 @@ package ndt7
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -428,4 +429,35 @@ func TestStuckPongEndsAtTheMaxTestDuration(t *testing.T) {
 	ch, err := client.StartUpload(context.Background())
 	testingx.Must(t, err, "failed to start upload")
 	waitForEnd(t, ch, client.maxTestDuration+2*time.Second)
+}
+
+// Cancelling a test ends it at once, even while a write is stuck on a network
+// that stopped carrying anything, over TLS as well.
+func TestCancellingEndsTheTest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		server func(http.Handler) *httptest.Server
+		scheme string
+	}{
+		{"ws", httptest.NewServer, "ws"},
+		{"wss", httptest.NewTLSServer, "wss"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := tc.server(pingingHandler(time.Minute))
+			t.Cleanup(srv.Close)
+			client := NewClient(clientName, clientVersion)
+			client.Scheme = tc.scheme
+			client.Server = strings.TrimPrefix(strings.TrimPrefix(srv.URL, "http://"), "https://")
+			client.Dialer.NetDialContext = dialStalling(func(_ []byte, written int) bool { return written >= 1<<20 })
+			client.Dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ch, err := client.StartUpload(ctx)
+			testingx.Must(t, err, "failed to start upload")
+			time.AfterFunc(time.Second, cancel)
+			waitForEnd(t, ch, 2*time.Second)
+		})
+	}
 }
