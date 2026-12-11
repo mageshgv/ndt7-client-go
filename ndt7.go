@@ -107,6 +107,12 @@ type Client struct {
 	// "wss" by NewClient, change it to "ws" for unencrypted ndt7.
 	Scheme string
 
+	// OnConnected, when set, is called with each test's connection once its
+	// WebSocket handshake is done, before the test sends or reads anything.
+	// What the connection has carried by then is the TLS and WebSocket
+	// handshakes, which the server's counters include and its clock does not.
+	OnConnected func(conn *websocket.Conn)
+
 	// connect is the function for connecting a specific
 	// websocket cnnection. It's set to its default value by
 	// NewClient, but you may override it.
@@ -236,6 +242,9 @@ func (c *Client) tryConnect(ctx context.Context, f testFn, s string) (<-chan spe
 	conn, err := c.doConnect(ctx, u.String())
 	if err != nil {
 		return nil, err
+	}
+	if c.OnConnected != nil {
+		c.OnConnected(conn)
 	}
 	ch := make(chan spec.Measurement)
 	go c.collectData(ctx, f, conn, ch)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -459,5 +460,30 @@ func TestCancellingEndsTheTest(t *testing.T) {
 			time.AfterFunc(time.Second, cancel)
 			waitForEnd(t, ch, 2*time.Second)
 		})
+	}
+}
+
+func TestOnConnectedComesBeforeTheTest(t *testing.T) {
+	client := newMockedClient()
+	var started atomic.Bool
+	startedBeforeConnected := false
+	client.OnConnected = func(*websocket.Conn) {
+		// A test started already has run by now.
+		time.Sleep(100 * time.Millisecond)
+		startedBeforeConnected = started.Load()
+	}
+	client.prepareUpload = func() (testFn, error) {
+		return func(ctx context.Context, conn websocketx.Conn, ch chan<- spec.Measurement) error {
+			started.Store(true)
+			close(ch)
+			return nil
+		}, nil
+	}
+	ch, err := client.StartUpload(context.Background())
+	testingx.Must(t, err, "failed to start upload")
+	for range ch {
+	}
+	if startedBeforeConnected {
+		t.Fatal("the test started before OnConnected was called")
 	}
 }
